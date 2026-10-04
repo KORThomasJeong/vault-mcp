@@ -109,3 +109,54 @@ def test_semantic_search_falls_back_from_missing_jikji_index(monkeypatch):
     assert calls[0][0] == "/usr/local/bin/jikji"
     assert calls[1][:4] == ["/bin/fast", "meeting note", "-n", "5"]
     assert out == "legacy result"
+
+
+def test_semantic_search_falls_back_to_qmd_when_fast_search_binary_missing(monkeypatch):
+    """A configured-but-missing FAST_SEARCH_BIN must not crash the tool.
+
+    Regression: .env pointed FAST_SEARCH_BIN at a retired Hermes profile path.
+    subprocess raised FileNotFoundError, which escaped as an MCP tool error, and
+    the QMD_BIN fallback was never reached because it only ran when
+    fast_search_bin was falsy.
+    """
+    calls = []
+
+    def fake_run(argv, timeout=external.DEFAULT_TIMEOUT):
+        calls.append(argv)
+        if argv[0] == "/bin/retired-fast":
+            raise FileNotFoundError(
+                2, "No such file or directory", "/bin/retired-fast"
+            )
+        return 0, "qmd result", ""
+
+    monkeypatch.setattr(external, "run", fake_run)
+
+    out = external.semantic_search(
+        None,
+        Path("/vault"),
+        "/bin/retired-fast",
+        "/bin/qmd",
+        "meeting note",
+        "obsidian",
+        5,
+    )
+
+    assert calls[0][0] == "/bin/retired-fast"
+    assert calls[1][0] == "/bin/qmd"
+    assert out == "qmd result"
+
+
+def test_semantic_search_reports_broken_fast_search_when_no_fallback(monkeypatch):
+    """With no QMD fallback, surface a clear message naming the bad path."""
+
+    def fake_run(argv, timeout=external.DEFAULT_TIMEOUT):
+        raise FileNotFoundError(2, "No such file or directory", "/bin/retired-fast")
+
+    monkeypatch.setattr(external, "run", fake_run)
+
+    out = external.semantic_search(
+        None, Path("/vault"), "/bin/retired-fast", None, "q", "obsidian", 5
+    )
+
+    assert "/bin/retired-fast" in out
+    assert "FAST_SEARCH_BIN" in out

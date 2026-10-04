@@ -26,3 +26,4 @@ uv.lock
 
 # runtime logs
 *.log
+.env.bak-*

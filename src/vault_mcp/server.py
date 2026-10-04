@@ -169,7 +169,14 @@ def build_server(config: Config) -> FastMCP:
     def vault_search(
         query: Annotated[str, Field(description="Search query.")],
         mode: Annotated[
-            str, Field(description="'semantic' (hybrid vector search) or 'title' (exact title/path lookup).")
+            str,
+            Field(
+                description="'semantic' (hybrid vector search over all notes) or "
+                "'title' (Wiki alias/headword lookup). NOTE: 'title' searches ONLY "
+                "the Wiki/ synthesis layer's titles and aliases — it does not match "
+                "source-note filenames. To find a source note (01-Inbox, 10-Projects, "
+                "30-Resources, …), use 'semantic'."
+            ),
         ] = "semantic",
         limit: Annotated[int, Field(ge=1, le=50, description="Max results.")] = 8,
         include_wiki: Annotated[
@@ -182,10 +189,17 @@ def build_server(config: Config) -> FastMCP:
             ),
         ] = False,
     ) -> str:
-        """Search the vault. 'semantic' for meaning-based discovery, 'title' for
-        finding a note by its name or path. By default, auto-generated Wiki/
-        index nodes are excluded from semantic results; pass include_wiki=true
-        to include them."""
+        """Search the vault.
+
+        'semantic' — meaning-based discovery across all notes. This is the
+        general-purpose mode; use it to find source notes by topic OR by name.
+        By default auto-generated Wiki/ index nodes are excluded; pass
+        include_wiki=true to include them.
+
+        'title' — exact lookup against Wiki/ page titles and their frontmatter
+        aliases. Returns nothing for source notes, which have no alias entry;
+        that is expected, not a failure. Use it when you know a Wiki headword
+        (e.g. '1인1Agent') and want its canonical page."""
         if mode == "title":
             return external.title_search(config.wiki_query_bin, query, limit)
         return external.semantic_search(

@@ -45,6 +45,7 @@ def semantic_search(
             return jikji_result
     # Prefer a warm fast-search front-end (e.g. a qa-search daemon) if configured;
     # it answers in milliseconds without loading a model per call.
+    fast_search_error: str | None = None
     if fast_search_bin:
         argv = [fast_search_bin, query, "-n", str(limit)]
         # By default, exclude auto-generated Wiki/ synthesis nodes (topic/entity/
@@ -52,15 +53,27 @@ def semantic_search(
         # summaries. The caller opts back in with include_wiki=True.
         if include_wiki:
             argv.append("--include-wiki")
-        code, out, err = run(argv)
-        if code != 0:
-            return f"Search failed ({code}): {err.strip() or out.strip()}"
-        return out.strip() or "(no results)"
+        try:
+            code, out, err = run(argv)
+        except OSError as exc:
+            # Configured but unusable — a retired path, a non-executable file, a
+            # dead symlink. Without this, subprocess's FileNotFoundError escapes as
+            # a tool error and QMD_BIN below is never reached, so one stale config
+            # line takes down search entirely. Degrade to the next backend instead.
+            fast_search_error = (
+                f"FAST_SEARCH_BIN is configured but unusable ({fast_search_bin}): {exc}"
+            )
+        else:
+            if code != 0:
+                return f"Search failed ({code}): {err.strip() or out.strip()}"
+            return out.strip() or "(no results)"
     if qmd_bin:
         code, out, err = run([qmd_bin, "query", query, "-c", collection, "-n", str(limit)])
         if code != 0:
             return f"Search failed ({code}): {err.strip() or out.strip()}"
         return out.strip() or "(no results)"
+    if fast_search_error:
+        return fast_search_error
     if jikji_error:
         return jikji_error
     return (

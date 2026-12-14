@@ -127,16 +127,20 @@ works (for nginx: `proxy_buffering off;`, a long `proxy_read_timeout`).
 ]}
 ```
 
-- 해시 만들기: `python -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" <토큰>`
+- 해시 만들기(토큰은 표준입력으로 받는다 — 명령줄 인자로 넘기면 셸 기록·`ps`에 남는다):
+  `python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.readline().rstrip("\r\n").encode()).hexdigest())'`
+  을 실행하고 토큰을 붙여 넣은 뒤 Enter.
 - 파일이 없으면 범위 토큰도 없다. 파일이 바뀌면(mtime·크기) 다음 요청에서 다시 읽으므로 재시작이
   필요 없다 — 새 토큰은 바로 통하고 지운 토큰은 바로 401. 파일이 깨지면 범위 토큰을 모두 막는다.
 - 읽기·검색·분류 도구는 그대로 쓸 수 있다.
 - `vault_write`: 최종 경로(`..`·절대경로·심볼릭 링크를 풀고, NFC 기준)가 `write_prefix` 아래가
   아니면 `{"error":"이 토큰은 20-Areas/본부/ 아래에만 쓸 수 있습니다"}`. 대소문자가 다르거나 NFD로
   쓴 접두어, 백슬래시도 거절한다. `write_prefix: null`이면 쓰기는 전부 거절.
-- 본문·frontmatter에 비밀값 꼴(`sk-`, `ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, `hqt_`,
+- 본문·frontmatter에 비밀값 꼴(`sk-`, `ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, `hqt_`·`hqv_`·`hqc_`,
   JWT, `PRIVATE KEY` 등)이 있으면 `{"error":"비밀값으로 보이는 글이 있어 쓰지 않았습니다"}`.
 - `vault_exec`·`vault_save_url`은 `exec`·`save_url`이 `true`가 아니면 거절한다.
+- `rebuild_index=true`는 무시하고 `"index":"범위 토큰은 색인을 다시 만들 수 없습니다"`를 돌려준다(쓰기는 한다).
+- 같은 sha256이 두 번 이상 있으면 경고(이름만)를 남기고 그 항목들을 모두 뺀다.
 
 ### Set up GitHub OAuth (github mode)
 

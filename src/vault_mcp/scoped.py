@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 SCOPE_CLAIM = "vault_scope"
 SECRET_ERROR = "비밀값으로 보이는 글이 있어 쓰지 않았습니다"
+NO_REINDEX_NOTE = "범위 토큰은 색인을 다시 만들 수 없습니다"
+SCOPED_SUB_PREFIX = "scoped:"
 NO_WRITE_ERROR = "이 토큰은 쓰기 권한이 없습니다"
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -124,21 +126,24 @@ def ensure_input_under_prefix(rel: str, prefix: str) -> None:
 
 # --- secret-looking text ----------------------------------------------------
 
-_B = r"(?<![A-Za-z0-9_])"  # token must not be glued to a preceding word
+# Distinctive vendor prefixes match anywhere (so `my_ghp_…` or `key=AKIA…` is
+# still caught). Only the generic `sk-` keeps a guard against a preceding
+# letter/digit, so prose such as "risk-…" / "task-…" isn't mistaken for a key.
 _SECRET_PATTERNS = re.compile(
     "|".join(
         [
-            _B + r"sk-(?:ant-)?[A-Za-z0-9_\-]{16,}",
-            _B + r"ghp_[A-Za-z0-9]{20,}",
-            _B + r"github_pat_[A-Za-z0-9_]{20,}",
-            _B + r"xox[bp]-[A-Za-z0-9\-]{10,}",
-            _B + r"AKIA[0-9A-Z]{16}",
-            _B + r"AIza[0-9A-Za-z_\-]{30,}",
-            _B + r"hq[bmt]_[A-Za-z0-9_\-]{16,}",
-            _B + r"bsmcp_[A-Za-z0-9_\-]{16,}",
-            _B + r"musemcp_[A-Za-z0-9_\-]{16,}",
+            r"(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_\-]{16,}",
+            r"[sr]k_live_[A-Za-z0-9]{16,}",
+            r"gh[pousr]_[A-Za-z0-9]{20,}",
+            r"github_pat_[A-Za-z0-9_]{20,}",
+            r"xox[bp]-[A-Za-z0-9\-]{10,}",
+            r"AKIA[0-9A-Z]{16}",
+            r"AIza[0-9A-Za-z_\-]{30,}",
+            r"hq[bmtcv]_[A-Za-z0-9_\-]{16,}",
+            r"bsmcp_[A-Za-z0-9_\-]{16,}",
+            r"musemcp_[A-Za-z0-9_\-]{16,}",
             r"eyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.",
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
         ]
     )
 )
@@ -162,6 +167,7 @@ def _parse_tokens(data: Any) -> dict[str, TokenScope]:
     if not isinstance(data, dict) or not isinstance(data.get("tokens"), list):
         raise ValueError('token file must be {"tokens": [...]}')
     out: dict[str, TokenScope] = {}
+    duplicates: dict[str, list[str]] = {}
     for i, entry in enumerate(data["tokens"]):
         try:
             if not isinstance(entry, dict):
@@ -174,6 +180,12 @@ def _parse_tokens(data: Any) -> dict[str, TokenScope]:
                 raise ValueError("sha256 must be 64 hex chars")
             prefix = entry.get("write_prefix")
             prefix = None if prefix is None else normalize_prefix(prefix)
+            if digest in duplicates:
+                duplicates[digest].append(name.strip())
+                continue
+            if digest in out:
+                duplicates[digest] = [out.pop(digest).name, name.strip()]
+                continue
             out[digest] = TokenScope(
                 name=name.strip(),
                 write_prefix=prefix,
@@ -184,6 +196,12 @@ def _parse_tokens(data: Any) -> dict[str, TokenScope]:
             # Never log the entry itself; the name is enough to find it.
             label = entry.get("name") if isinstance(entry, dict) else None
             logger.warning("tokens file: skipping entry #%d (%s): %s", i, label, e)
+    for names in duplicates.values():
+        # Same hash listed twice: which scope applies is ambiguous, so neither.
+        logger.warning(
+            "tokens file: duplicate sha256 for entries %s; dropping all of them",
+            ", ".join(repr(n) for n in names),
+        )
     return out
 
 
@@ -198,7 +216,7 @@ class ScopedTokenVerifier(TokenVerifier):
         # insufficient_scope; the *vault* limits live in SCOPE_CLAIM.
         self._scopes_claim = list(scopes or ["user"])
         self._lock = threading.Lock()
-        self._stamp: tuple[int, int] | None = None
+        self._stamp: tuple[int, ...] | None = None
         self._tokens: dict[str, TokenScope] = {}
 
     def _current(self) -> dict[str, TokenScope]:
@@ -211,7 +229,9 @@ class ScopedTokenVerifier(TokenVerifier):
         except OSError as e:
             logger.warning("tokens file unreadable (%s); no scoped tokens", e)
             return {}
-        stamp = (st.st_mtime_ns, st.st_size)
+        # mtime alone can miss a same-size rewrite within the clock tick, or a
+        # file swapped in by rename with its mtime preserved; inode/ctime catch it.
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
         with self._lock:
             if stamp == self._stamp:
                 return self._tokens
@@ -232,7 +252,7 @@ class ScopedTokenVerifier(TokenVerifier):
         if scope is None:
             return None
         claims = {
-            "sub": f"scoped:{scope.name}",
+            "sub": f"{SCOPED_SUB_PREFIX}{scope.name}",
             "client_id": f"vault-mcp-scoped:{scope.name}",
             # Holding a registered token is the authorization (like the owner
             # token); the limits travel in SCOPE_CLAIM and the tools enforce them.
@@ -252,10 +272,23 @@ class ScopedTokenVerifier(TokenVerifier):
 
 
 def current_scope() -> TokenScope | None:
-    """The scope of the current request's token, or None (owner / OAuth / no auth)."""
+    """The scope of the current request's token, or None (owner / OAuth / no auth).
+
+    Fails closed: a token that is plainly a scoped one (``sub`` starts with
+    ``scoped:``) but whose scope claim is missing or malformed gets a scope that
+    allows no writes, no exec and no save_url."""
     from fastmcp.server.dependencies import get_access_token
 
     token = get_access_token()
     if token is None:
         return None
-    return TokenScope.from_claims(getattr(token, "claims", None))
+    claims = getattr(token, "claims", None) or {}
+    scope = TokenScope.from_claims(claims)
+    if scope is None and str(claims.get("sub") or "").startswith(SCOPED_SUB_PREFIX):
+        return TokenScope(
+            name=str(claims["sub"])[len(SCOPED_SUB_PREFIX):],
+            write_prefix=None,
+            exec=False,
+            save_url=False,
+        )
+    return scope

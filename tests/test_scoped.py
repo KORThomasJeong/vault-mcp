@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -477,3 +478,138 @@ async def test_github_mode_scoped_and_owner(vault, tokens_file):
             {"folder": "10-Projects", "filename": "g", "content": "g"},
         )
         assert owner.get("path") == "10-Projects/g.md", owner
+
+
+# --- fix round 1 ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "my_ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "x=AKIAABCDEFGHIJKLMNOP",
+        "gho_abcdefghijklmnopqrstuvwxyz0123456789",
+        "ghs_abcdefghijklmnopqrstuvwxyz0123456789",
+        "ghu_abcdefghijklmnopqrstuvwxyz0123456789",
+        "ghr_abcdefghijklmnopqrstuvwxyz0123456789",
+        "sk_live_abcdefghijklmnop1234",
+        "rk_live_abcdefghijklmnop1234",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "token_hqt_0123456789abcdef0123456789abcdef",
+        "hqv_0123456789abcdef0123456789abcdef",
+        "hqc_0123456789abcdef0123456789abcdef",
+    ],
+)
+def test_contains_secret_hits_more(text):
+    assert contains_secret(text)
+
+
+def _rebuild_cmd(marker: Path) -> str:
+    script = marker.parent / "rebuild.py"
+    script.write_text(
+        f"from pathlib import Path\nPath({marker.as_posix()!r}).write_text('ran')\n",
+        encoding="utf-8",
+    )
+    return f"{Path(sys.executable).as_posix()} {script.as_posix()}"
+
+
+async def test_scoped_write_ignores_rebuild_index(vault, tokens_file, tmp_path):
+    marker = tmp_path / "rebuilt.txt"
+    cfg = _cfg(vault, tokens_file, INDEX_REBUILD_CMD=_rebuild_cmd(marker))
+    async with asgi_server(build_server(cfg)) as srv:
+        out = await _call(
+            srv, TEAM, "vault_write",
+            {"folder": "20-Areas/본부", "filename": "ri", "content": "x", "rebuild_index": True},
+        )
+        assert out.get("path") == "20-Areas/본부/ri.md", out
+        assert out["index"] == "범위 토큰은 색인을 다시 만들 수 없습니다"
+        assert not marker.exists()
+        # owner still rebuilds
+        out = await _call(
+            srv, OWNER, "vault_write",
+            {"folder": "10-Projects", "filename": "ri", "content": "x", "rebuild_index": True},
+        )
+        assert out["index"] == "Index rebuilt.", out
+        assert marker.exists()
+
+
+async def test_scoped_save_url_ignores_rebuild_index(vault, tmp_path):
+    f = tmp_path / "tokens.json"
+    _write_tokens(f, [_team_entry(save_url=True)])
+    marker = tmp_path / "rebuilt.txt"
+    cfg = _cfg(vault, f, INDEX_REBUILD_CMD=_rebuild_cmd(marker))
+    async with asgi_server(build_server(cfg)) as srv:
+        out = await _call(
+            srv, TEAM, "vault_save_url",
+            {"url": "https://example.com", "rebuild_index": True},
+        )
+    assert out["index"] == "범위 토큰은 색인을 다시 만들 수 없습니다"
+    assert not marker.exists()
+
+
+async def test_verifier_detects_same_size_same_mtime_swap(tmp_path):
+    f = tmp_path / "tokens.json"
+    raw_a = "swap-raw-token-aaaaaaaaaaaaaaaa"
+    raw_b = "swap-raw-token-bbbbbbbbbbbbbbbb"
+    _write_tokens(f, [_team_entry(raw=raw_a)])
+    v = ScopedTokenVerifier(f)
+    assert await v.verify_token(raw_a) is not None
+    old = f.stat()
+
+    # Same size, same mtime, swapped in by rename (new inode).
+    tmp = tmp_path / "tokens.json.new"
+    tmp.write_text(f.read_text(encoding="utf-8").replace(_sha(raw_a), _sha(raw_b)), encoding="utf-8")
+    os.utime(tmp, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(tmp, f)
+    new = f.stat()
+    assert (new.st_size, new.st_mtime_ns) == (old.st_size, old.st_mtime_ns)
+    if (new.st_ino, new.st_ctime_ns) == (old.st_ino, old.st_ctime_ns):
+        pytest.skip("filesystem reports no inode/ctime change on rename")
+    assert await v.verify_token(raw_a) is None
+    assert await v.verify_token(raw_b) is not None
+
+
+async def test_verifier_drops_duplicate_hashes(tmp_path, caplog):
+    f = tmp_path / "tokens.json"
+    _write_tokens(
+        f,
+        [
+            _team_entry(),
+            _team_entry(name="hq-dup", write_prefix="10-Projects/"),
+            _local_entry(),
+        ],
+    )
+    v = ScopedTokenVerifier(f)
+    with caplog.at_level("WARNING"):
+        assert await v.verify_token(TEAM) is None
+        assert await v.verify_token(LOCAL) is not None
+    msgs = " ".join(r.getMessage() for r in caplog.records)
+    assert "hq-teams" in msgs and "hq-dup" in msgs
+    assert _sha(TEAM) not in msgs
+
+
+def test_current_scope_fails_closed_without_claim(monkeypatch):
+    import fastmcp.server.dependencies as deps
+    from fastmcp.server.auth import AccessToken
+
+    from vault_mcp.scoped import current_scope
+
+    def fake(claims):
+        return AccessToken(token="t", client_id="c", scopes=[], claims=claims)
+
+    monkeypatch.setattr(deps, "get_access_token", lambda: fake({"sub": "scoped:hq-teams"}))
+    scope = current_scope()
+    assert scope is not None
+    assert (scope.write_prefix, scope.exec, scope.save_url) == (None, False, False)
+
+    monkeypatch.setattr(
+        deps, "get_access_token",
+        lambda: fake({"sub": "scoped:x", "vault_scope": "garbage"}),
+    )
+    assert current_scope().write_prefix is None
+
+    # owner / OAuth tokens stay unrestricted
+    monkeypatch.setattr(deps, "get_access_token", lambda: fake({"sub": "owner"}))
+    assert current_scope() is None
+    monkeypatch.setattr(deps, "get_access_token", lambda: fake({"login": "alice"}))
+    assert current_scope() is None

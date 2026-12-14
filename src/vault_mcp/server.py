@@ -23,6 +23,7 @@ from .config import Config
 from .guards import GuardError, VaultGuard
 from .notes import read_note, write_note
 from .scoped import (
+    NO_REINDEX_NOTE,
     NO_WRITE_ERROR,
     SECRET_ERROR,
     ScopedTokenVerifier,
@@ -448,7 +449,12 @@ def build_server(config: Config) -> FastMCP:
         except GuardError as e:
             return {"error": str(e)}
         if rebuild_index:
-            result["index"] = external.rebuild_index(config.index_rebuild_cmd)
+            # Scoped tokens never trigger the (heavy) index rebuild.
+            result["index"] = (
+                NO_REINDEX_NOTE
+                if scope is not None
+                else external.rebuild_index(config.index_rebuild_cmd)
+            )
         return result
 
     @mcp.tool
@@ -468,7 +474,11 @@ def build_server(config: Config) -> FastMCP:
             return {"error": "이 토큰은 vault_save_url을 쓸 수 없습니다"}
         result = external.save_url(config.save_link_bin, url, folder)
         if rebuild_index:
-            result["index"] = external.rebuild_index(config.index_rebuild_cmd)
+            result["index"] = (
+                NO_REINDEX_NOTE
+                if scope is not None
+                else external.rebuild_index(config.index_rebuild_cmd)
+            )
         return result
 
     @mcp.tool

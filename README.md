@@ -111,6 +111,33 @@ works (for nginx: `proxy_buffering off;`, a long `proxy_read_timeout`).
 > accepts GitHub OAuth *and* the static token simultaneously (MultiAuth). Details
 > in [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md).
 
+### 범위 토큰 (다른 서비스용 제한 토큰)
+
+본부 같은 다른 서비스에 볼트를 열어 줄 때 쓰는 제한된 Bearer 토큰이다. 주인 토큰·GitHub
+로그인에 **더해** 받으며(`token`·`github` 모드 모두), 그 둘의 동작은 바뀌지 않는다.
+`none` 모드에서는 인증이 없으므로 범위도 적용되지 않는다.
+
+토큰 파일(`TOKENS_FILE`, 기본 `~/.config/vault-mcp/tokens.json`, 권한 0600 권장)에는
+토큰 원문이 아니라 **sha256 hex**만 둔다.
+
+```json
+{"tokens": [
+  {"name": "hq-teams", "sha256": "<hex64>", "write_prefix": "20-Areas/본부/", "exec": false, "save_url": false},
+  {"name": "hq-local", "sha256": "<hex64>", "write_prefix": null, "exec": false, "save_url": false}
+]}
+```
+
+- 해시 만들기: `python -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" <토큰>`
+- 파일이 없으면 범위 토큰도 없다. 파일이 바뀌면(mtime·크기) 다음 요청에서 다시 읽으므로 재시작이
+  필요 없다 — 새 토큰은 바로 통하고 지운 토큰은 바로 401. 파일이 깨지면 범위 토큰을 모두 막는다.
+- 읽기·검색·분류 도구는 그대로 쓸 수 있다.
+- `vault_write`: 최종 경로(`..`·절대경로·심볼릭 링크를 풀고, NFC 기준)가 `write_prefix` 아래가
+  아니면 `{"error":"이 토큰은 20-Areas/본부/ 아래에만 쓸 수 있습니다"}`. 대소문자가 다르거나 NFD로
+  쓴 접두어, 백슬래시도 거절한다. `write_prefix: null`이면 쓰기는 전부 거절.
+- 본문·frontmatter에 비밀값 꼴(`sk-`, `ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, `hqt_`,
+  JWT, `PRIVATE KEY` 등)이 있으면 `{"error":"비밀값으로 보이는 글이 있어 쓰지 않았습니다"}`.
+- `vault_exec`·`vault_save_url`은 `exec`·`save_url`이 `true`가 아니면 거절한다.
+
 ### Set up GitHub OAuth (github mode)
 
 1. Register an OAuth App at <https://github.com/settings/developers> → **New OAuth App**:

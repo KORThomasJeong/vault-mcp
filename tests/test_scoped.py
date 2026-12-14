@@ -1,0 +1,479 @@
+"""Scoped static tokens: hashed in a token file, reloaded on change, enforced
+per tool (vault_write prefix, vault_exec / vault_save_url flags, secret reject).
+
+End-to-end tests run the real HTTP app in-process (auth middleware included)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import unicodedata
+from pathlib import Path
+
+import pytest
+from fastmcp.utilities.tests import asgi_server
+
+from vault_mcp.config import Config
+from vault_mcp.scoped import (
+    ScopeError,
+    ScopedTokenVerifier,
+    contains_secret,
+    ensure_under_prefix,
+)
+from vault_mcp.server import build_server
+
+OWNER = "owner-secret-token-0123456789"
+TEAM = "team-raw-token-abcdefghijklmnop"
+LOCAL = "local-raw-token-qrstuvwxyz012345"
+PREFIX = "20-Areas/본부/"
+SCOPE_ERR = "이 토큰은 20-Areas/본부/ 아래에만 쓸 수 있습니다"
+SECRET_ERR = "비밀값으로 보이는 글이 있어 쓰지 않았습니다"
+
+
+def _sha(raw: str) -> str:
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _write_tokens(path: Path, entries: list[dict]) -> None:
+    path.write_text(json.dumps({"tokens": entries}, ensure_ascii=False), encoding="utf-8")
+    # Make sure the mtime visibly moves even on coarse-resolution filesystems.
+    st = path.stat()
+    bump = getattr(_write_tokens, "_n", 0) + 1
+    _write_tokens._n = bump
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + bump * 1_000_000_000))
+
+
+def _team_entry(raw: str = TEAM, **over) -> dict:
+    entry = {
+        "name": "hq-teams",
+        "sha256": _sha(raw),
+        "write_prefix": PREFIX,
+        "exec": False,
+        "save_url": False,
+    }
+    entry.update(over)
+    return entry
+
+
+def _local_entry() -> dict:
+    return {
+        "name": "hq-local",
+        "sha256": _sha(LOCAL),
+        "write_prefix": None,
+        "exec": False,
+        "save_url": False,
+    }
+
+
+@pytest.fixture
+def vault(tmp_path):
+    v = tmp_path / "vault"
+    (v / "20-Areas" / "본부").mkdir(parents=True)
+    (v / "10-Projects").mkdir(parents=True)
+    (v / "01-Inbox").mkdir()
+    return v
+
+
+@pytest.fixture
+def tokens_file(tmp_path):
+    f = tmp_path / "tokens.json"
+    _write_tokens(f, [_team_entry(), _local_entry()])
+    return f
+
+
+def _cfg(vault: Path, tokens_file: Path, **extra) -> Config:
+    env = {
+        "VAULT_PATH": str(vault),
+        "MCP_AUTH_TOKEN": OWNER,
+        "TOKENS_FILE": str(tokens_file),
+    }
+    env.update(extra)
+    return Config.from_env(env)
+
+
+def _payload(result):
+    sc = result.structured_content
+    if sc is not None:
+        return sc.get("result", sc) if isinstance(sc, dict) else sc
+    return result.content[0].text
+
+
+async def _call(running, token: str, tool: str, args: dict):
+    async with running.client(auth=token) as client:
+        res = await client.call_tool(tool, args, raise_on_error=False)
+    return _payload(res)
+
+
+@pytest.fixture
+async def running(vault, tokens_file):
+    async with asgi_server(build_server(_cfg(vault, tokens_file))) as srv:
+        yield srv
+
+
+# --- config ---------------------------------------------------------------
+
+
+def test_tokens_file_default(tmp_path):
+    cfg = Config.from_env({"VAULT_PATH": str(tmp_path)})
+    assert cfg.tokens_file == Path("~/.config/vault-mcp/tokens.json").expanduser()
+
+
+def test_tokens_file_override(tmp_path):
+    cfg = Config.from_env({"VAULT_PATH": str(tmp_path), "TOKENS_FILE": str(tmp_path / "t.json")})
+    assert cfg.tokens_file == tmp_path / "t.json"
+
+
+# --- verifier -------------------------------------------------------------
+
+
+async def test_verifier_hashes_and_reloads(tmp_path):
+    f = tmp_path / "tokens.json"
+    v = ScopedTokenVerifier(f)
+    assert await v.verify_token(TEAM) is None  # no file → no scoped tokens
+
+    _write_tokens(f, [_team_entry()])
+    tok = await v.verify_token(TEAM)
+    assert tok is not None
+    assert tok.claims["trusted"] is True
+    assert tok.claims["vault_scope"] == {
+        "name": "hq-teams",
+        "write_prefix": PREFIX,
+        "exec": False,
+        "save_url": False,
+    }
+    # the raw token never lands in the claims
+    assert TEAM not in json.dumps(tok.claims, ensure_ascii=False)
+    # the hash itself is not a valid bearer
+    assert await v.verify_token(_sha(TEAM)) is None
+
+    _write_tokens(f, [_team_entry(raw="other-raw-token-zzzzzzzzzzzzzz")])
+    assert await v.verify_token(TEAM) is None
+    assert await v.verify_token("other-raw-token-zzzzzzzzzzzzzz") is not None
+
+
+async def test_verifier_broken_file_fails_closed(tmp_path):
+    f = tmp_path / "tokens.json"
+    _write_tokens(f, [_team_entry()])
+    v = ScopedTokenVerifier(f)
+    assert await v.verify_token(TEAM) is not None
+    f.write_text("{not json", encoding="utf-8")
+    os.utime(f, ns=(0, f.stat().st_mtime_ns + 5_000_000_000))
+    assert await v.verify_token(TEAM) is None
+
+
+async def test_verifier_skips_invalid_entries(tmp_path):
+    f = tmp_path / "tokens.json"
+    _write_tokens(
+        f,
+        [
+            {"name": "bad-hash", "sha256": "xyz", "write_prefix": PREFIX},
+            {"name": "bad-prefix", "sha256": _sha("p1-raw-token-aaaaaaaaaaaa"), "write_prefix": "../x/"},
+            {"name": "abs-prefix", "sha256": _sha("p2-raw-token-aaaaaaaaaaaa"), "write_prefix": "/etc/"},
+            _team_entry(),
+        ],
+    )
+    v = ScopedTokenVerifier(f)
+    assert await v.verify_token("p1-raw-token-aaaaaaaaaaaa") is None
+    assert await v.verify_token("p2-raw-token-aaaaaaaaaaaa") is None
+    assert await v.verify_token(TEAM) is not None
+
+
+async def test_verifier_prefix_normalised(tmp_path):
+    f = tmp_path / "tokens.json"
+    nfd = unicodedata.normalize("NFD", "20-Areas/본부")  # no trailing slash, NFD
+    _write_tokens(f, [_team_entry(write_prefix=nfd)])
+    tok = await ScopedTokenVerifier(f).verify_token(TEAM)
+    assert tok.claims["vault_scope"]["write_prefix"] == PREFIX
+
+
+# --- path check (pure) ----------------------------------------------------
+
+
+def test_ensure_under_prefix_accepts_inside(vault):
+    ensure_under_prefix(vault, vault / "20-Areas" / "본부" / "a.md", PREFIX)
+    ensure_under_prefix(vault, vault / "20-Areas" / "본부" / "sub" / "a.md", PREFIX)
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ("10-Projects", "x.md"),
+        ("20-Areas", "본부x", "a.md"),  # sibling sharing the prefix string
+        ("20-Areas", "a.md"),
+        ("20-Areas", unicodedata.normalize("NFD", "본부"), "a.md"),  # NFD
+    ],
+)
+def test_ensure_under_prefix_rejects(vault, parts):
+    with pytest.raises(ScopeError) as ei:
+        ensure_under_prefix(vault, vault.joinpath(*parts), PREFIX)
+    assert str(ei.value) == SCOPE_ERR
+
+
+def test_ensure_under_prefix_case(vault):
+    target = vault / "20-areas" / "본부" / "a.md"
+    if (vault / "20-areas").exists():
+        # Case-insensitive FS (Windows/macOS): resolve() yields the real
+        # "20-Areas" directory — genuinely the same place, so it is allowed.
+        # vault_write still refuses such input lexically (see e2e test).
+        ensure_under_prefix(vault, target, PREFIX)
+    else:
+        with pytest.raises(ScopeError):
+            ensure_under_prefix(vault, target, PREFIX)
+
+
+def test_ensure_under_prefix_rejects_outside_vault(vault, tmp_path):
+    # What a symlink pointing out of the vault resolves to.
+    with pytest.raises(ScopeError):
+        ensure_under_prefix(vault, tmp_path / "elsewhere" / "a.md", PREFIX)
+
+
+def test_ensure_under_prefix_resolves_symlinks(vault):
+    link = vault / "20-Areas" / "본부" / "escape"
+    try:
+        os.symlink(vault / "10-Projects", link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks need privilege on this platform")
+    with pytest.raises(ScopeError):
+        ensure_under_prefix(vault, link / "x.md", PREFIX)
+
+
+# --- secrets --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "key sk-abcdefghijklmnopqrstuvwxyz123456",
+        "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+        "xoxb-1234567890-abcdefghijkl",
+        "xoxp-1234567890-abcdefghijkl",
+        "AKIAABCDEFGHIJKLMNOP",
+        "AIzaSyA1234567890abcdefghijklmnopqrstu",
+        "hqt_0123456789abcdef0123456789abcdef",
+        "hqb_0123456789abcdef0123456789abcdef",
+        "hqm_0123456789abcdef0123456789abcdef",
+        "bsmcp_0123456789abcdef0123456789",
+        "musemcp_0123456789abcdef0123456789",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc",
+        "-----BEGIN PRIVATE KEY-----",
+    ],
+)
+def test_contains_secret_hits(text):
+    assert contains_secret(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "risk-free task-list desk-top",
+        "본부 회의 요약: 다음 할 일 3가지",
+        "ask-me-anything",
+        "-----BEGIN PUBLIC KEY-----",
+    ],
+)
+def test_contains_secret_ignores_prose(text):
+    assert not contains_secret(text)
+
+
+# --- end to end: scoped token ---------------------------------------------
+
+
+async def test_scoped_write_inside_prefix_ok(running, vault):
+    out = await _call(
+        running, TEAM, "vault_write",
+        {"folder": "20-Areas/본부", "filename": "요약", "content": "# 요약"},
+    )
+    assert out.get("path") == "20-Areas/본부/요약.md", out
+    assert (vault / "20-Areas" / "본부" / "요약.md").is_file()
+
+
+async def test_scoped_append_inside_prefix_ok(running, vault):
+    (vault / "20-Areas" / "본부" / "log.md").write_text("a\n", encoding="utf-8")
+    out = await _call(
+        running, TEAM, "vault_write",
+        {"folder": "20-Areas/본부/", "filename": "log.md", "content": "b", "mode": "append"},
+    )
+    assert out.get("mode") == "append", out
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        "20-Areas/본부/../../10-Projects",  # traversal
+        "20-Areas/본부/..",
+        "10-Projects",  # plainly outside
+        "20-areas/본부",  # case
+        unicodedata.normalize("NFD", "20-Areas/본부"),  # NFD look-alike
+        "/20-Areas/본부",  # absolute
+        "20-Areas\\본부\\..\\..\\10-Projects",  # backslashes
+    ],
+)
+async def test_scoped_write_outside_prefix_rejected(running, vault, folder):
+    out = await _call(
+        running, TEAM, "vault_write",
+        {"folder": folder, "filename": "x", "content": "x"},
+    )
+    assert out == {"error": SCOPE_ERR}
+    assert not (vault / "10-Projects" / "x.md").exists()
+    assert not list(vault.rglob("x.md"))
+
+
+async def test_scoped_write_via_symlink_rejected(running, vault):
+    link = vault / "20-Areas" / "본부" / "escape"
+    try:
+        os.symlink(vault / "10-Projects", link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks need privilege on this platform")
+    out = await _call(
+        running, TEAM, "vault_write",
+        {"folder": "20-Areas/본부/escape", "filename": "x", "content": "x"},
+    )
+    assert out == {"error": SCOPE_ERR}
+    assert not (vault / "10-Projects" / "x.md").exists()
+
+
+async def test_scoped_write_via_file_symlink_rejected(running, vault):
+    target = vault / "10-Projects" / "victim.md"
+    target.write_text("orig\n", encoding="utf-8")
+    link = vault / "20-Areas" / "본부" / "victim.md"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks need privilege on this platform")
+    out = await _call(
+        running, TEAM, "vault_write",
+        {"folder": "20-Areas/본부", "filename": "victim.md", "content": "pwn", "mode": "overwrite"},
+    )
+    assert out == {"error": SCOPE_ERR}
+    assert target.read_text(encoding="utf-8") == "orig\n"
+
+
+async def test_null_prefix_denies_all_writes(running, vault):
+    out = await _call(
+        running, LOCAL, "vault_write",
+        {"folder": "20-Areas/본부", "filename": "x", "content": "x"},
+    )
+    assert "error" in out and "path" not in out
+    assert not list(vault.rglob("x.md"))
+
+
+async def test_scoped_token_can_read(running, vault):
+    (vault / "10-Projects" / "r.md").write_text("hello\n", encoding="utf-8")
+    for tok in (TEAM, LOCAL):
+        out = await _call(running, tok, "vault_read", {"path": "10-Projects/r.md"})
+        assert out["content"] == "hello\n"
+
+
+async def test_scoped_exec_rejected(running):
+    out = await _call(running, TEAM, "vault_exec", {"command": "echo hi"})
+    assert out["ok"] is False and "vault_exec" in out["error"]
+    assert "stdout" not in out
+
+
+async def test_scoped_save_url_rejected(running):
+    out = await _call(running, TEAM, "vault_save_url", {"url": "https://example.com"})
+    assert "vault_save_url" in out["error"]
+
+
+async def test_scoped_exec_allowed_when_flagged(vault, tmp_path):
+    f = tmp_path / "tokens.json"
+    _write_tokens(f, [_team_entry(exec=True)])
+    async with asgi_server(build_server(_cfg(vault, f))) as srv:
+        out = await _call(srv, TEAM, "vault_exec", {"command": "echo hi"})
+    assert "vault_exec" not in out.get("error", "")
+
+
+async def test_scoped_secret_in_content_rejected(running, vault):
+    out = await _call(
+        running, TEAM, "vault_write",
+        {"folder": "20-Areas/본부", "filename": "s", "content": "키: ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
+    )
+    assert out == {"error": SECRET_ERR}
+    assert not (vault / "20-Areas" / "본부" / "s.md").exists()
+
+
+async def test_scoped_secret_in_frontmatter_rejected(running, vault):
+    out = await _call(
+        running, TEAM, "vault_write",
+        {
+            "folder": "20-Areas/본부",
+            "filename": "s",
+            "content": "ok",
+            "frontmatter": {"topics": ["a"], "meta": {"k": "hqt_0123456789abcdef0123456789abcdef"}},
+        },
+    )
+    assert out == {"error": SECRET_ERR}
+    assert not (vault / "20-Areas" / "본부" / "s.md").exists()
+
+
+# --- owner token unchanged ------------------------------------------------
+
+
+async def test_owner_token_unrestricted(running, vault):
+    out = await _call(
+        running, OWNER, "vault_write",
+        {"folder": "10-Projects", "filename": "o", "content": "ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
+    )
+    assert out.get("path") == "10-Projects/o.md", out
+    out = await _call(running, OWNER, "vault_exec", {"command": "echo hi"})
+    assert "vault_exec" not in out.get("error", "")
+    out = await _call(running, OWNER, "vault_save_url", {"url": "https://example.com"})
+    assert "vault_save_url" not in out.get("error", "")
+
+
+async def test_unknown_token_rejected(running):
+    async with running.http_client(headers={"Authorization": "Bearer nope"}) as http:
+        r = await http.post("/mcp", json={})
+    assert r.status_code == 401
+
+
+async def test_token_file_change_takes_effect(vault, tokens_file):
+    async with asgi_server(build_server(_cfg(vault, tokens_file))) as srv:
+        new_raw = "brand-new-raw-token-0123456789ab"
+        async with srv.http_client(headers={"Authorization": f"Bearer {new_raw}"}) as http:
+            assert (await http.post("/mcp", json={})).status_code == 401
+
+        _write_tokens(tokens_file, [_team_entry(raw=new_raw)])  # TEAM removed
+        out = await _call(
+            srv, new_raw, "vault_write",
+            {"folder": "20-Areas/본부", "filename": "n", "content": "n"},
+        )
+        assert out.get("path") == "20-Areas/본부/n.md", out
+
+        async with srv.http_client(headers={"Authorization": f"Bearer {TEAM}"}) as http:
+            assert (await http.post("/mcp", json={})).status_code == 401
+
+
+# --- github mode: scoped tokens ride along MultiAuth + allowlist ------------
+
+
+async def test_github_mode_scoped_and_owner(vault, tokens_file):
+    cfg = _cfg(
+        vault,
+        tokens_file,
+        AUTH_MODE="github",
+        GITHUB_CLIENT_ID="cid",
+        GITHUB_CLIENT_SECRET="sec",
+        BASE_URL="http://127.0.0.1",
+        GITHUB_ALLOWED_USERS="alice",
+    )
+    async with asgi_server(build_server(cfg)) as srv:
+        ok = await _call(
+            srv, TEAM, "vault_write",
+            {"folder": "20-Areas/본부", "filename": "g", "content": "g"},
+        )
+        assert ok.get("path") == "20-Areas/본부/g.md", ok
+        bad = await _call(
+            srv, TEAM, "vault_write",
+            {"folder": "10-Projects", "filename": "g", "content": "g"},
+        )
+        assert bad == {"error": SCOPE_ERR}
+        owner = await _call(
+            srv, OWNER, "vault_write",
+            {"folder": "10-Projects", "filename": "g", "content": "g"},
+        )
+        assert owner.get("path") == "10-Projects/g.md", owner

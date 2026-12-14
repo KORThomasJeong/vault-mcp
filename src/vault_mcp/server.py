@@ -22,6 +22,13 @@ from . import external, webhook
 from .config import Config
 from .guards import GuardError, VaultGuard
 from .notes import read_note, write_note
+from .scoped import (
+    NO_WRITE_ERROR,
+    SECRET_ERROR,
+    ScopedTokenVerifier,
+    contains_secret,
+    current_scope,
+)
 from .taxonomy import build_taxonomy
 
 # --- vault_exec: allowlisted command execution on the vault host ----------
@@ -283,13 +290,23 @@ def build_server(config: Config) -> FastMCP:
 
     auth = None
     allowlist_mw = None
+    # Scoped tokens (hash-only token file) are accepted IN ADDITION to the owner
+    # token / GitHub OAuth whenever auth is on. The verifier is always present —
+    # the file may appear later and is re-read when it changes.
+    scoped_verifier = ScopedTokenVerifier(config.tokens_file)
     if config.auth_mode == "token" and config.auth_token:
-        from fastmcp.server.auth import StaticTokenVerifier
+        from fastmcp.server.auth import MultiAuth, StaticTokenVerifier
 
-        auth = StaticTokenVerifier(
-            tokens={config.auth_token: {"sub": "owner", "client_id": "vault-mcp"}}
+        auth = MultiAuth(
+            verifiers=[
+                StaticTokenVerifier(
+                    tokens={config.auth_token: {"sub": "owner", "client_id": "vault-mcp"}}
+                ),
+                scoped_verifier,
+            ]
         )
     elif config.auth_mode == "github":
+        from fastmcp.server.auth import MultiAuth
         from fastmcp.server.auth.providers.github import GitHubProvider
 
         from .auth import AllowlistMiddleware
@@ -299,33 +316,32 @@ def build_server(config: Config) -> FastMCP:
             client_secret=config.github_client_secret,
             base_url=config.base_url,
         )
+        # Accept GitHub OAuth (Claude Desktop / claude.ai) AND, as extra
+        # verification paths, the owner static token (Claude Code / automation)
+        # and scoped tokens. OAuth owns the discovery routes. Static and scoped
+        # tokens are marked "trusted" so the allowlist middleware lets them
+        # through — holding the secret already authorizes them; scoped tokens'
+        # limits are enforced per tool.
+        verifiers = []
         if config.auth_token:
-            # Accept BOTH: GitHub OAuth (Claude Desktop / claude.ai) AND a static
-            # token (Claude Code / automation). OAuth owns the discovery routes;
-            # the token is an extra verification path. The token is marked
-            # "trusted" so the allowlist middleware lets it through — holding the
-            # secret already authorizes it.
-            from fastmcp.server.auth import MultiAuth, StaticTokenVerifier
+            from fastmcp.server.auth import StaticTokenVerifier
 
-            auth = MultiAuth(
-                server=github,
-                verifiers=[
-                    StaticTokenVerifier(
-                        tokens={
-                            config.auth_token: {
-                                "sub": "static-token",
-                                "client_id": "vault-mcp",
-                                "trusted": True,
-                                # Match the scope the OAuth resource requires so the
-                                # token isn't rejected with insufficient_scope.
-                                "scopes": ["user"],
-                            }
+            verifiers.append(
+                StaticTokenVerifier(
+                    tokens={
+                        config.auth_token: {
+                            "sub": "static-token",
+                            "client_id": "vault-mcp",
+                            "trusted": True,
+                            # Match the scope the OAuth resource requires so the
+                            # token isn't rejected with insufficient_scope.
+                            "scopes": ["user"],
                         }
-                    )
-                ],
+                    }
+                )
             )
-        else:
-            auth = github
+        verifiers.append(scoped_verifier)
+        auth = MultiAuth(server=github, verifiers=verifiers)
         allowlist_mw = AllowlistMiddleware(config.github_allowed_users)
 
     mcp = FastMCP("Vault MCP", auth=auth)
@@ -416,8 +432,19 @@ def build_server(config: Config) -> FastMCP:
     ) -> dict:
         """Create, overwrite, or append to a note. The caller chooses `folder`
         (see vault_taxonomy). Writes are restricted to the PARA source buckets."""
+        scope = current_scope()
+        scope_prefix = None
+        if scope is not None:
+            if scope.write_prefix is None:
+                return {"error": NO_WRITE_ERROR}
+            if contains_secret(folder, filename, content, frontmatter):
+                return {"error": SECRET_ERROR}
+            scope_prefix = scope.write_prefix
         try:
-            result = write_note(guard, folder, filename, content, mode, frontmatter)
+            result = write_note(
+                guard, folder, filename, content, mode, frontmatter,
+                scope_prefix=scope_prefix,
+            )
         except GuardError as e:
             return {"error": str(e)}
         if rebuild_index:
@@ -436,6 +463,9 @@ def build_server(config: Config) -> FastMCP:
     ) -> dict:
         """Fetch a URL, extract clean text, and save it as a note. Returns a
         small preview so you can write an executive summary back with vault_write."""
+        scope = current_scope()
+        if scope is not None and not scope.save_url:
+            return {"error": "이 토큰은 vault_save_url을 쓸 수 없습니다"}
         result = external.save_url(config.save_link_bin, url, folder)
         if rebuild_index:
             result["index"] = external.rebuild_index(config.index_rebuild_cmd)
@@ -460,6 +490,9 @@ def build_server(config: Config) -> FastMCP:
         its stdout/stderr/exit code. Shell syntax (pipes, redirects, chaining,
         substitution) is refused, file paths stay inside the vault root, and
         python3/bash may only run scripts under ~/.hermes/ and ~/.claude/."""
+        scope = current_scope()
+        if scope is not None and not scope.exec:
+            return {"ok": False, "error": "이 토큰은 vault_exec를 쓸 수 없습니다"}
         return run_vault_exec(command, config.vault_path)
 
     # --- transcript-done webhook (STT-web → auto MOM) ---------------------

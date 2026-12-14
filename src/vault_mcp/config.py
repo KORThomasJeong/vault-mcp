@@ -30,6 +30,8 @@ class Config:
     github_client_id: str | None
     github_client_secret: str | None
     github_allowed_users: frozenset[str]
+    # scoped static tokens (sha256 only); re-read when the file changes
+    tokens_file: Path
     # transport
     host: str
     port: int
@@ -123,6 +125,9 @@ class Config:
             github_client_id=github_client_id,
             github_client_secret=opt("GITHUB_CLIENT_SECRET"),
             github_allowed_users=allowed,
+            tokens_file=Path(
+                opt("TOKENS_FILE") or "~/.config/vault-mcp/tokens.json"
+            ).expanduser(),
             host=env.get("MCP_HOST", "127.0.0.1").strip() or "127.0.0.1",
             port=int(env.get("MCP_PORT", "8848").strip() or "8848"),
             path=env.get("MCP_PATH", "/mcp").strip() or "/mcp",

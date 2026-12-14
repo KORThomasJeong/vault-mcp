@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 from .guards import GuardError, VaultGuard
+from .scoped import ensure_input_under_prefix, ensure_under_prefix
 
 MAX_READ_BYTES = 512_000  # guard against accidentally returning a giant file
 
@@ -42,7 +43,12 @@ def write_note(
     mode: str = "create",
     frontmatter: dict | None = None,
     now: datetime | None = None,
+    scope_prefix: str | None = None,
 ) -> dict:
+    """Write a note. With `scope_prefix` (a scoped token's write_prefix) the
+    target must stay under that prefix — checked on the caller's input and again
+    on the fully resolved path (symlinks followed) — or ScopeError is raised
+    before anything is written."""
     if mode not in ("create", "overwrite", "append"):
         raise GuardError(f"Invalid mode: {mode!r}")
     if "/" in filename or filename in ("", ".", ".."):
@@ -51,7 +57,11 @@ def write_note(
         filename += ".md"
 
     rel = f"{folder.rstrip('/')}/{filename}"
+    if scope_prefix is not None:
+        ensure_input_under_prefix(rel, scope_prefix)
     path = guard.check_writable(rel)
+    if scope_prefix is not None:
+        ensure_under_prefix(guard.vault_root, path, scope_prefix)
 
     exists = path.exists()
     if mode == "create" and exists:

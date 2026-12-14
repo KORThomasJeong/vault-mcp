@@ -42,6 +42,8 @@ class Config:
     wiki_query_bin: str | None
     save_link_bin: str | None
     index_rebuild_cmd: str | None
+    # command printing the vault taxonomy as JSON (sole reader of the whitelists)
+    taxonomy_cmd: str | None
     # transcript-done webhook (STT-web → auto MOM). The route is only mounted
     # when transcript_hook_secret is set — no secret, no unauthenticated way to
     # fire a headless `claude -p`.
@@ -131,6 +133,7 @@ class Config:
             wiki_query_bin=opt("WIKI_QUERY_BIN"),
             save_link_bin=opt("SAVE_LINK_BIN"),
             index_rebuild_cmd=opt("INDEX_REBUILD_CMD"),
+            taxonomy_cmd=opt("TAXONOMY_CMD"),
             transcript_hook_secret=opt("TRANSCRIPT_HOOK_SECRET"),
             claude_bin=opt("CLAUDE_BIN") or "claude",
             transcript_hook_timeout=int(

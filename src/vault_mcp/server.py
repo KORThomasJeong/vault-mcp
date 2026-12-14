@@ -7,6 +7,9 @@ which folder it belongs in (via the `vault_taxonomy` tool).
 
 from __future__ import annotations
 
+import glob
+import os
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -21,72 +24,243 @@ from .guards import GuardError, VaultGuard
 from .notes import read_note, write_note
 from .taxonomy import build_taxonomy
 
-# --- vault_exec: allowlisted shell access on the vault host ---------------
+# --- vault_exec: allowlisted command execution on the vault host ----------
 #
-# Single-user server (auth-gated by the GitHub allowlist + static token), so we
-# keep this deliberately permissive per the owner's choice:
-#   1) the command must start with an approved prefix,
-#   2) `rm` is confined to the vault root,
-#   3) 15s timeout.
-# No command-chaining/pipe restrictions — the connecting account is trusted.
-# See docs/CHANGELOG.md for the trade-off.
+# Hardened 2026-12-14: the command is NEVER handed to a shell. It is split with
+# shlex into argv and run with shell=False, so chaining / pipes / redirects /
+# substitution / $VAR expansion cannot happen. On top of that:
+#   1) argv[0] must be one of VAULT_EXEC_ALLOWED_COMMANDS (exact name),
+#   2) shell metacharacters (; | & ` $( > < newline) are refused outright,
+#      because without a shell they would silently mean something else,
+#   3) every path argument of find/ls/rm/mv/cp/mkdir/cat must resolve inside
+#      the vault root (globs are expanded here, like a shell would, and every
+#      match is checked); `find` loses its exec/write/delete actions,
+#   4) `python3` / `bash` may only run a script under ~/.hermes/ / ~/.claude/
+#      (no -c, no interpreter flags),
+#   5) 15s timeout, cwd = vault root, stdin = /dev/null.
 
-VAULT_EXEC_ALLOWED_PREFIXES: tuple[str, ...] = (
-    "find ",
-    "ls ",
-    "ls",  # bare `ls`
-    "rm ",
-    "mv ",
-    "cp ",
-    "mkdir ",
-    "cat ",
-    "echo ",
-    "bash ~/.claude/",
-    "python3 ~/.hermes/",
-    "hermes ",
+VAULT_EXEC_ALLOWED_COMMANDS: tuple[str, ...] = (
+    "find",
+    "ls",
+    "rm",
+    "mv",
+    "cp",
+    "mkdir",
+    "cat",
+    "echo",
+    "hermes",
+    "python3",
+    "bash",
 )
+# Backwards-compatible name (callers/tests may still import it).
+VAULT_EXEC_ALLOWED_PREFIXES = VAULT_EXEC_ALLOWED_COMMANDS
+
+_PATH_CONFINED_COMMANDS = frozenset({"find", "ls", "rm", "mv", "cp", "mkdir", "cat"})
+_SHELL_METACHARS: tuple[str, ...] = (";", "|", "&", "`", "$(", ">", "<", "\n", "\r")
+# find actions that execute, delete, write files, read start points from a
+# file, follow symlinks out of the vault, or shift argument parsing (-D/-O).
+_FIND_FORBIDDEN = frozenset(
+    {
+        "-exec", "-execdir", "-ok", "-okdir", "-delete",
+        "-fprint", "-fprint0", "-fprintf", "-fls", "-files0-from",
+        "-L", "-follow", "-D",
+    }
+)
+_FIND_EXPR_START = ("(", ")", "!", ",")
+_SCRIPT_ROOTS = {"python3": "~/.hermes", "bash": "~/.claude"}
+_GLOB_CHARS = frozenset("*?[")
+_SHORT_OPTS_RE = re.compile(r"-[A-Za-z0-9]+")
+
+
+class _Rejected(Exception):
+    def __init__(self, payload: dict) -> None:
+        super().__init__(payload.get("error", "rejected"))
+        self.payload = payload
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _resolve_against(arg: str, base: Path) -> Path:
+    p = Path(arg)
+    if not p.is_absolute():
+        p = base / p
+    return p.resolve()
+
+
+def _confine(arg: str, vault_root: Path, cmd: str) -> Path:
+    """Resolve `arg` (relative to the vault root) and require it inside it."""
+    try:
+        resolved = _resolve_against(arg, vault_root)
+    except (OSError, RuntimeError, ValueError):
+        raise _Rejected({"ok": False, "error": f"Bad path: {arg}"})
+    if not _is_within(resolved, vault_root):
+        raise _Rejected(
+            {
+                "ok": False,
+                "error": f"{cmd} is confined to the vault root: {vault_root}",
+                "offending_path": arg,
+            }
+        )
+    return resolved
+
+
+def _check_option(tok: str, vault_root: Path, cmd: str) -> None:
+    """Options of path-confined commands: `--name[=value]` (value confined like
+    a path, so e.g. `--target-directory=/etc` is refused) or a plain cluster of
+    short letters/digits (`-la`, `-rf`)."""
+    if tok.startswith("--"):
+        _name, eq, value = tok.partition("=")
+        if eq:
+            _confine(value, vault_root, cmd)
+        return
+    if not _SHORT_OPTS_RE.fullmatch(tok):
+        raise _Rejected({"ok": False, "error": f"Unsupported option syntax: {tok}"})
+
+
+def _expand_path_arg(tok: str, vault_root: Path) -> list[str]:
+    """Do what a shell would do for a path word: `~` and glob expansion."""
+    expanded = os.path.expanduser(tok)
+    if _GLOB_CHARS & set(expanded):
+        if os.path.isabs(expanded):
+            matches = glob.glob(expanded)
+        else:
+            matches = glob.glob(expanded, root_dir=str(vault_root))
+        if matches:
+            return sorted(matches)
+    return [expanded]
+
+
+def _build_find_argv(argv: list[str], vault_root: Path) -> list[str]:
+    for tok in argv[1:]:
+        if tok in _FIND_FORBIDDEN or tok.startswith("-O"):
+            raise _Rejected(
+                {
+                    "ok": False,
+                    "error": f"find option not allowed: {tok} "
+                    "(exec/delete/write/symlink-follow actions are disabled)",
+                }
+            )
+    out = [argv[0]]
+    i = 1
+    while i < len(argv) and argv[i] in ("-H", "-P"):
+        out.append(argv[i])
+        i += 1
+    # Starting points: everything before the first expression token.
+    while i < len(argv) and not (
+        argv[i].startswith("-") or argv[i] in _FIND_EXPR_START
+    ):
+        path = os.path.expanduser(argv[i])
+        _confine(path, vault_root, "find")
+        out.append(path)
+        i += 1
+    out.extend(argv[i:])  # expression (patterns are left for find itself)
+    return out
+
+
+def _build_confined_argv(argv: list[str], vault_root: Path) -> list[str]:
+    cmd = argv[0]
+    out = [cmd]
+    end_of_opts = False
+    for tok in argv[1:]:
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            out.append(tok)
+            continue
+        if not end_of_opts and tok.startswith("-") and tok != "-":
+            _check_option(tok, vault_root, cmd)
+            out.append(tok)
+            continue
+        for path in _expand_path_arg(tok, vault_root):
+            resolved = _confine(path, vault_root, cmd)
+            if cmd == "rm" and resolved == vault_root:
+                raise _Rejected(
+                    {
+                        "ok": False,
+                        "error": "rm refuses to remove the vault root itself",
+                        "offending_path": tok,
+                    }
+                )
+            out.append(path)
+    return out
+
+
+def _build_script_argv(argv: list[str]) -> list[str]:
+    cmd = argv[0]
+    root_spec = _SCRIPT_ROOTS[cmd]
+    if len(argv) < 2 or argv[1].startswith("-"):
+        raise _Rejected(
+            {
+                "ok": False,
+                "error": f"{cmd} only runs a script under {root_spec}/ "
+                f"(no -c or interpreter flags): {cmd} {root_spec}/<script> [args...]",
+            }
+        )
+    root = Path(os.path.expanduser(root_spec)).resolve()
+    script = os.path.expanduser(argv[1])
+    try:
+        resolved = Path(script).resolve() if os.path.isabs(script) else None
+    except (OSError, RuntimeError, ValueError):
+        resolved = None
+    if resolved is None or resolved == root or root not in resolved.parents:
+        raise _Rejected(
+            {
+                "ok": False,
+                "error": f"{cmd} scripts must live under {root_spec}/",
+                "offending_path": argv[1],
+            }
+        )
+    return [cmd, script, *argv[2:]]
 
 
 def run_vault_exec(command: str, vault_root: Path) -> dict:
-    """Validate and run an allowlisted shell command. `rm` stays in the vault."""
+    """Validate and run an allowlisted command WITHOUT a shell (argv only)."""
     cmd = command.strip()
     if not cmd:
         return {"ok": False, "error": "Empty command"}
 
-    if not any(cmd.startswith(p) for p in VAULT_EXEC_ALLOWED_PREFIXES):
+    bad = [m for m in _SHELL_METACHARS if m in cmd]
+    if bad:
+        return {
+            "ok": False,
+            "error": "Shell syntax is not supported: vault_exec runs a single "
+            "command without a shell, so pipes, redirects, chaining, "
+            "substitution and newlines are refused "
+            f"(found: {' '.join(repr(b) for b in bad)}). "
+            "Run one command per call; to create or change a note use vault_write.",
+        }
+
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return {"ok": False, "error": "Unparseable command"}
+    if not argv:
+        return {"ok": False, "error": "Empty command"}
+
+    if argv[0] not in VAULT_EXEC_ALLOWED_COMMANDS:
         return {
             "ok": False,
             "error": "Command not in allowlist",
-            "allowed_prefixes": list(VAULT_EXEC_ALLOWED_PREFIXES),
+            "allowed_prefixes": list(VAULT_EXEC_ALLOWED_COMMANDS),
         }
 
-    # rm is the one irreversible op we still fence to the vault root.
-    if cmd.split(maxsplit=1)[0] == "rm":
-        try:
-            tokens = shlex.split(cmd)
-        except ValueError:
-            return {"ok": False, "error": "Unparseable command"}
-        for tok in tokens[1:]:
-            if tok.startswith("-"):
-                continue
-            target = Path(tok).expanduser()
-            if not target.is_absolute():
-                target = vault_root / tok
-            try:
-                resolved = target.resolve()
-            except OSError:
-                return {"ok": False, "error": f"Bad path: {tok}"}
-            if resolved != vault_root and vault_root not in resolved.parents:
-                return {
-                    "ok": False,
-                    "error": f"rm is confined to the vault root: {vault_root}",
-                    "offending_path": tok,
-                }
+    try:
+        if argv[0] == "find":
+            argv = _build_find_argv(argv, vault_root)
+        elif argv[0] in _PATH_CONFINED_COMMANDS:
+            argv = _build_confined_argv(argv, vault_root)
+        elif argv[0] in _SCRIPT_ROOTS:
+            argv = _build_script_argv(argv)
+        # echo / hermes: plain argv, nothing to confine.
+    except _Rejected as r:
+        return r.payload
 
     try:
         result = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
@@ -163,7 +337,7 @@ def build_server(config: Config) -> FastMCP:
         """Return the vault's folder tree, PARA policy, and subcategory
         whitelists. Call this FIRST when deciding where to save a note, then pass
         the chosen folder to `vault_write`."""
-        return build_taxonomy(config.vault_path)
+        return build_taxonomy(config.vault_path, config.taxonomy_cmd)
 
     @mcp.tool
     def vault_search(
@@ -272,17 +446,20 @@ def build_server(config: Config) -> FastMCP:
         command: Annotated[
             str,
             Field(
-                description="Allowlisted shell command to run on the vault host "
-                "(cwd = vault root). Only approved prefixes are permitted; "
-                "command chaining/substitution is rejected and rm/mv/cp are "
-                "confined to the vault root."
+                description="One allowlisted command to run on the vault host "
+                "(cwd = vault root), e.g. `ls 01-Inbox` or "
+                "`find . -iname '*keyword*' -not -path '*/.*'`. No shell: pipes, "
+                "redirects, `;`/`&&` chaining and `$(...)` are refused (use "
+                "vault_write to write files). Allowed: find, ls, rm, mv, cp, "
+                "mkdir, cat, echo (paths must stay inside the vault root), "
+                "hermes, python3 ~/.hermes/<script>, bash ~/.claude/<script>."
             ),
         ],
     ) -> dict:
-        """Run an allowlisted shell command on the vault host and return its
-        stdout/stderr/exit code. Only pre-approved command prefixes are allowed,
-        shell operators that chain or escape the command are refused, and
-        destructive operations stay inside the vault root."""
+        """Run one allowlisted command (no shell) on the vault host and return
+        its stdout/stderr/exit code. Shell syntax (pipes, redirects, chaining,
+        substitution) is refused, file paths stay inside the vault root, and
+        python3/bash may only run scripts under ~/.hermes/ and ~/.claude/."""
         return run_vault_exec(command, config.vault_path)
 
     # --- transcript-done webhook (STT-web → auto MOM) ---------------------

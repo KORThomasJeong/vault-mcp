@@ -134,6 +134,13 @@ a local model or a hosted embeddings API (e.g. OpenAI / Azure OpenAI
 neither `FAST_SEARCH_BIN` nor `QMD_BIN` is set, semantic search reports itself
 disabled and read/write/taxonomy keep working.
 
+### AutoRAG 엔진 (선택)
+
+`vault_search`에 `engine='autorag'`를 주면(또는 `VAULT_SEARCH_ENGINE=autorag`) AutoRAG Lite의 HTTP MCP에
+`autorag.search`를 부른다. 필요한 환경변수는 `AUTORAG_MCP_URL`, `AUTORAG_MCP_TOKEN`, `AUTORAG_VAULT_ROOTS`,
+`AUTORAG_TIMEOUT`(README "볼트 검색 엔진" 절 참고). AutoRAG에 닿지 못하면 자동으로 `qa`로 찾고 결과 맨 위에
+그 이유를 한 줄 적는다. 기본값은 `qa`이므로 아무것도 설정하지 않으면 동작이 바뀌지 않는다.
+
 ## Health checks
 
 ```bash

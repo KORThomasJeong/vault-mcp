@@ -13,12 +13,13 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
+import anyio
 from fastmcp import FastMCP
 from pydantic import Field
 
-from . import external, webhook
+from . import autorag, external, webhook
 from .config import Config
 from .guards import GuardError, VaultGuard
 from .notes import read_note, write_note
@@ -356,8 +357,31 @@ def build_server(config: Config) -> FastMCP:
         the chosen folder to `vault_write`."""
         return build_taxonomy(config.vault_path, config.taxonomy_cmd)
 
+    def _main_readable(rel: str) -> bool:
+        # vault_read가 막는 경로(색인·로그·옛 덤프, 볼트 밖)는 결과에서도 뺀다.
+        # 원격(AutoRAG) 결과 경로라 이상한 글자(널 바이트 등)로 resolve가 GuardError 아닌
+        # ValueError/OSError를 낼 수 있다 — 도구가 터지지 않고 그 결과만 버린다.
+        try:
+            guard.check_readable(rel)
+        except (ValueError, OSError):  # GuardError는 ValueError의 하위 클래스
+            return False
+        return True
+
+    def _qa_search(query: str, limit: int, include_wiki: bool) -> str:
+        return external.semantic_search(
+            config.jikji_bin,
+            config.vault_path,
+            config.fast_search_bin,
+            config.qmd_bin,
+            query,
+            "obsidian",
+            limit,
+            include_wiki,
+            config.jikji_auto_prepare,
+        )
+
     @mcp.tool
-    def vault_search(
+    async def vault_search(
         query: Annotated[str, Field(description="Search query.")],
         mode: Annotated[
             str,
@@ -379,31 +403,92 @@ def build_server(config: Config) -> FastMCP:
                 "search the Wiki synthesis layer (e.g. 'Compiled Truth' entries)."
             ),
         ] = False,
+        engine: Annotated[
+            Literal["qa", "autorag"] | None,
+            Field(
+                description="Semantic search engine. 'qa' (the default qa-search "
+                "daemon, main vault only) or 'autorag' (AutoRAG Lite, can also "
+                "search the archive vault). Omit to use the server default "
+                "(VAULT_SEARCH_ENGINE). If AutoRAG is unavailable the search falls "
+                "back to 'qa' and says so on the first line."
+            ),
+        ] = None,
+        vault: Annotated[
+            Literal["main", "archive", "all"],
+            Field(
+                description="Which vault to search: 'main' (default; paths can be "
+                "passed to vault_read), 'archive' (paths are prefixed 'archive:' and "
+                "cannot be read with vault_read) or 'all'. 'archive'/'all' need "
+                "engine='autorag'."
+            ),
+        ] = "main",
     ) -> str:
         """Search the vault.
 
         'semantic' — meaning-based discovery across all notes. This is the
         general-purpose mode; use it to find source notes by topic OR by name.
         By default auto-generated Wiki/ index nodes are excluded; pass
-        include_wiki=true to include them.
+        include_wiki=true to include them. `engine` picks the backend ('qa' or
+        'autorag'); `vault` picks main / archive / all (archive and all need
+        engine='autorag').
 
         'title' — exact lookup against Wiki/ page titles and their frontmatter
         aliases. Returns nothing for source notes, which have no alias entry;
         that is expected, not a failure. Use it when you know a Wiki headword
-        (e.g. '1인1Agent') and want its canonical page."""
+        (e.g. '1인1Agent') and want its canonical page. Main vault only."""
         if mode == "title":
-            return external.title_search(config.wiki_query_bin, query, limit)
-        return external.semantic_search(
-            config.jikji_bin,
-            config.vault_path,
-            config.fast_search_bin,
-            config.qmd_bin,
-            query,
-            "obsidian",
-            limit,
-            include_wiki,
-            config.jikji_auto_prepare,
-        )
+            if vault != "main":
+                return (
+                    "title 검색은 main 볼트의 Wiki 제목·별칭만 찾습니다. "
+                    "archive·all 볼트는 mode='semantic', engine='autorag'로 찾으세요."
+                )
+            return await anyio.to_thread.run_sync(
+                external.title_search, config.wiki_query_bin, query, limit
+            )
+
+        chosen = engine or config.vault_search_engine
+        if chosen == "autorag":
+            try:
+                return await autorag.run_search(
+                    url=config.autorag_mcp_url,
+                    token=config.autorag_mcp_token,
+                    roots=config.autorag_vault_roots,
+                    timeout=config.autorag_timeout,
+                    query=query,
+                    limit=limit,
+                    vault=vault,
+                    include_wiki=include_wiki,
+                    main_readable=_main_readable,
+                )
+            except autorag.AutoragError as e:
+                reason = str(e)
+            if vault == "archive":
+                return (
+                    f"AutoRAG를 쓰지 못했습니다: {reason}\n"
+                    "archive 볼트는 기본 검색(qa)이 지원하지 않아 찾지 못했습니다. "
+                    "잠시 뒤 다시 시도하세요."
+                )
+            notice = f"AutoRAG를 쓰지 못해 기본 검색(qa)으로 찾았습니다: {reason}"
+            if vault == "all":
+                notice += "\n(qa는 main 볼트만 찾습니다 — archive 볼트 결과는 빠졌습니다.)"
+            result = await anyio.to_thread.run_sync(
+                _qa_search, query, limit, include_wiki
+            )
+            return f"{notice}\n{result}"
+
+        # engine == "qa"
+        if vault == "archive":
+            return (
+                "qa 엔진은 main 볼트만 찾습니다. archive 볼트는 "
+                "engine='autorag'로 찾으세요."
+            )
+        result = await anyio.to_thread.run_sync(_qa_search, query, limit, include_wiki)
+        if vault == "all":
+            return (
+                "qa 엔진은 main 볼트만 찾습니다(archive 볼트는 빠짐). "
+                "두 볼트를 함께 찾으려면 engine='autorag'를 쓰세요.\n" + result
+            )
+        return result
 
     @mcp.tool
     def vault_read(

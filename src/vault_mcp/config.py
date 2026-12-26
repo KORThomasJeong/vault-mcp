@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from .autorag import ENGINE_CHOICES, VaultRoot, parse_vault_roots
+
 
 def _env_flag(env: Mapping[str, str], name: str, default: bool = False) -> bool:
     raw = env.get(name)
@@ -56,6 +58,12 @@ class Config:
     transcript_mcp_config: str | None
     transcript_prompt_guide: str
     transcript_root: str
+    # vault_search 엔진 선택(qa = 기존 qa-search 경로, autorag = AutoRAG Lite HTTP MCP)
+    vault_search_engine: str = "qa"
+    autorag_mcp_url: str | None = None
+    autorag_mcp_token: str | None = None
+    autorag_vault_roots: tuple[VaultRoot, ...] = ()
+    autorag_timeout: float = 15.0
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> "Config":
@@ -117,6 +125,23 @@ class Config:
                     "GitHub logins) so only you can connect."
                 )
 
+        engine = (opt("VAULT_SEARCH_ENGINE") or "qa").lower()
+        if engine not in ENGINE_CHOICES:
+            raise RuntimeError(
+                f"VAULT_SEARCH_ENGINE은 {'|'.join(ENGINE_CHOICES)} 중 하나여야 합니다: {engine!r}"
+            )
+        try:
+            autorag_roots = parse_vault_roots(env.get("AUTORAG_VAULT_ROOTS"))
+        except ValueError as e:
+            raise RuntimeError(str(e)) from None
+        raw_timeout = opt("AUTORAG_TIMEOUT") or "15"
+        try:
+            autorag_timeout = float(raw_timeout)
+        except ValueError:
+            raise RuntimeError(f"AUTORAG_TIMEOUT은 초 단위 숫자여야 합니다: {raw_timeout!r}") from None
+        if autorag_timeout <= 0:
+            raise RuntimeError(f"AUTORAG_TIMEOUT은 0보다 커야 합니다: {raw_timeout!r}")
+
         return cls(
             vault_path=vault_path,
             auth_mode=auth_mode,
@@ -166,4 +191,9 @@ class Config:
                 opt("TRANSCRIPT_ROOT")
                 or "10-Projects/SK에코플랜트 AI Transformation/Transcripts"
             ),
+            vault_search_engine=engine,
+            autorag_mcp_url=opt("AUTORAG_MCP_URL"),
+            autorag_mcp_token=opt("AUTORAG_MCP_TOKEN"),
+            autorag_vault_roots=autorag_roots,
+            autorag_timeout=autorag_timeout,
         )

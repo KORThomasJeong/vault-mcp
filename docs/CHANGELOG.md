@@ -5,6 +5,12 @@ All notable changes to vault-mcp.
 ## Unreleased
 
 ### Added
+- **`vault_search` 엔진 선택**: `engine`(`qa`\|`autorag`, 기본은 `VAULT_SEARCH_ENGINE`, 그 기본은 `qa`)과
+  `vault`(`main` 기본 \| `archive` \| `all`) 인자. `autorag`는 AutoRAG Lite HTTP MCP의 `autorag.search`를
+  Bearer 토큰으로 부르고(`AUTORAG_TIMEOUT` 시간 제한), 사본 경로를 `AUTORAG_VAULT_ROOTS`로 볼트 상대 경로로
+  바꾼다(archive은 `archive:` 머리·읽기 미지원). 실패하면 `qa`로 넘어가고 첫 줄에 이유를 적는다.
+  `engine=qa`·`vault=main`면 출력은 예전과 같다. 새 설정: `VAULT_SEARCH_ENGINE`, `AUTORAG_MCP_URL`,
+  `AUTORAG_MCP_TOKEN`, `AUTORAG_VAULT_ROOTS`, `AUTORAG_TIMEOUT`.
 - **Transcript-done webhook** (`POST /hooks/transcript-done`): a custom HTTP
   route on the same FastMCP process — MCP protocol and this webhook share one
   server but are separate doors. When STT-web pushes a raw transcript into the

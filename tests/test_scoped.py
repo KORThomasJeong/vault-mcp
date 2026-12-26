@@ -613,3 +613,105 @@ def test_current_scope_fails_closed_without_claim(monkeypatch):
     assert current_scope() is None
     monkeypatch.setattr(deps, "get_access_token", lambda: fake({"login": "alice"}))
     assert current_scope() is None
+
+
+# --- exec_allow: exact commands without exec -------------------------------
+
+ALLOWED = "ls 10-Projects"
+EXEC_DENIED = {"ok": False, "error": "이 토큰은 vault_exec를 쓸 수 없습니다"}
+
+
+@pytest.fixture
+async def allow_running(vault, tmp_path):
+    (vault / "10-Projects" / "keep.md").write_text("keep\n", encoding="utf-8")
+    f = tmp_path / "allow-tokens.json"
+    _write_tokens(f, [_team_entry(exec_allow=[ALLOWED, "cat ../outside.txt"])])
+    async with asgi_server(build_server(_cfg(vault, f))) as srv:
+        yield srv
+
+
+async def test_exec_allow_exact_command_runs(allow_running):
+    out = await _call(allow_running, TEAM, "vault_exec", {"command": ALLOWED})
+    assert out["ok"] is True, out
+    assert out["stdout"] == "keep.md"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls 10-Projects -a",
+        "ls 10-Projects 01-Inbox",
+        "ls 10-Projects ",
+        " ls 10-Projects",
+        "ls  10-Projects",
+        "ls 10-Projects\n",
+        "ls '10-Projects'",
+        "ls 10-Projects/",
+        "ls",
+        "LS 10-Projects",
+        "rm 10-Projects/keep.md",
+        "ls 10-Projects; rm 10-Projects/keep.md",
+        "echo hi",
+    ],
+)
+async def test_exec_allow_anything_else_rejected(allow_running, vault, command):
+    out = await _call(allow_running, TEAM, "vault_exec", {"command": command})
+    assert out == EXEC_DENIED
+    assert (vault / "10-Projects" / "keep.md").exists()
+
+
+async def test_exec_allow_still_goes_through_exec_checks(allow_running, vault):
+    (vault.parent / "outside.txt").write_text("secret\n", encoding="utf-8")
+    out = await _call(allow_running, TEAM, "vault_exec", {"command": "cat ../outside.txt"})
+    assert out["ok"] is False and "confined to the vault root" in out["error"]
+
+
+async def test_exec_allow_does_not_widen_writes(allow_running, vault):
+    out = await _call(
+        allow_running, TEAM, "vault_write",
+        {"folder": "10-Projects", "filename": "x", "content": "x"},
+    )
+    assert out == {"error": SCOPE_ERR}
+    out = await _call(allow_running, TEAM, "vault_save_url", {"url": "https://example.com"})
+    assert "vault_save_url" in out["error"]
+
+
+@pytest.mark.parametrize("form", ["NFC", "NFD"])
+async def test_exec_allow_does_not_normalise_unicode(vault, tmp_path, form):
+    other = "NFD" if form == "NFC" else "NFC"
+    f = tmp_path / "tokens.json"
+    _write_tokens(f, [_team_entry(exec_allow=[unicodedata.normalize(form, "echo 본부")])])
+    async with asgi_server(build_server(_cfg(vault, f))) as srv:
+        same = await _call(
+            srv, TEAM, "vault_exec", {"command": unicodedata.normalize(form, "echo 본부")}
+        )
+        differs = await _call(
+            srv, TEAM, "vault_exec", {"command": unicodedata.normalize(other, "echo 본부")}
+        )
+    assert same["ok"] is True, same
+    assert differs == EXEC_DENIED
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [ALLOWED, {ALLOWED: True}, True, 1, [ALLOWED, 1], [None], [""], ["  "], [[ALLOWED]]],
+)
+async def test_verifier_malformed_exec_allow_fails_closed(tmp_path, bad):
+    f = tmp_path / "tokens.json"
+    _write_tokens(f, [_team_entry(exec_allow=bad), _local_entry()])
+    v = ScopedTokenVerifier(f)
+    assert await v.verify_token(TEAM) is None
+    assert await v.verify_token(LOCAL) is not None
+
+
+def test_exec_allow_survives_claims_round_trip():
+    from vault_mcp.scoped import SCOPE_CLAIM, TokenScope
+
+    def restore(value):
+        return TokenScope.from_claims({SCOPE_CLAIM: {"name": "n", "exec_allow": value}})
+
+    assert restore([ALLOWED]).exec_allow == (ALLOWED,)
+    assert restore((ALLOWED,)).exec_allow == (ALLOWED,)
+    # anything malformed allows nothing (never a substring match on a string)
+    for bad in (ALLOWED, [ALLOWED, 1], {ALLOWED: True}, True, None):
+        assert restore(bad).exec_allow == ()

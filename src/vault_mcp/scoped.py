@@ -4,7 +4,7 @@ The token file holds only sha256 hex digests, never the raw tokens:
 
     {"tokens": [
       {"name": "hq-teams", "sha256": "<hex64>", "write_prefix": "20-Areas/본부/",
-       "exec": false, "save_url": false},
+       "exec": false, "save_url": false, "exec_allow": ["ls 01-Inbox"]},
       {"name": "hq-local", "sha256": "<hex64>", "write_prefix": null,
        "exec": false, "save_url": false}
     ]}
@@ -19,6 +19,9 @@ The token file holds only sha256 hex digests, never the raw tokens:
       resolved; NFC) must sit under ``write_prefix``; ``null`` denies all writes;
       the body / frontmatter must not look like it contains a secret.
     - vault_exec / vault_save_url: refused unless the matching flag is true.
+    - vault_exec with ``exec`` false still runs a command that is literally equal
+      to one of the optional ``exec_allow`` strings (no trimming, patterns or
+      Unicode normalisation).
 """
 
 from __future__ import annotations
@@ -58,6 +61,7 @@ class TokenScope:
     write_prefix: str | None
     exec: bool
     save_url: bool
+    exec_allow: tuple[str, ...] = ()
 
     @classmethod
     def from_claims(cls, claims: dict[str, Any] | None) -> "TokenScope | None":
@@ -65,12 +69,28 @@ class TokenScope:
         if not isinstance(raw, dict):
             return None
         prefix = raw.get("write_prefix")
+        try:
+            exec_allow = parse_exec_allow(raw.get("exec_allow"))
+        except ValueError:
+            exec_allow = ()
         return cls(
             name=str(raw.get("name") or ""),
             write_prefix=prefix if isinstance(prefix, str) and prefix else None,
             exec=raw.get("exec") is True,
             save_url=raw.get("save_url") is True,
+            exec_allow=exec_allow,
         )
+
+
+def parse_exec_allow(raw: Any) -> tuple[str, ...]:
+    """The exact commands as written (never normalised); None means none."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)) or not all(
+        isinstance(c, str) and c.strip() for c in raw
+    ):
+        raise ValueError("exec_allow must be a list of non-empty strings")
+    return tuple(raw)
 
 
 def scope_error_message(prefix: str) -> str:
@@ -180,6 +200,7 @@ def _parse_tokens(data: Any) -> dict[str, TokenScope]:
                 raise ValueError("sha256 must be 64 hex chars")
             prefix = entry.get("write_prefix")
             prefix = None if prefix is None else normalize_prefix(prefix)
+            exec_allow = parse_exec_allow(entry.get("exec_allow"))
             if digest in duplicates:
                 duplicates[digest].append(name.strip())
                 continue
@@ -191,6 +212,7 @@ def _parse_tokens(data: Any) -> dict[str, TokenScope]:
                 write_prefix=prefix,
                 exec=entry.get("exec") is True,
                 save_url=entry.get("save_url") is True,
+                exec_allow=exec_allow,
             )
         except ValueError as e:
             # Never log the entry itself; the name is enough to find it.
@@ -260,6 +282,8 @@ class ScopedTokenVerifier(TokenVerifier):
             "scopes": self._scopes_claim,
             SCOPE_CLAIM: asdict(scope),
         }
+        if not scope.exec_allow:
+            del claims[SCOPE_CLAIM]["exec_allow"]
         return AccessToken(
             # The raw token stays out of the claims; the hash is enough to trace.
             token=digest,

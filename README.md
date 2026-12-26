@@ -123,7 +123,9 @@ works (for nginx: `proxy_buffering off;`, a long `proxy_read_timeout`).
 ```json
 {"tokens": [
   {"name": "hq-teams", "sha256": "<hex64>", "write_prefix": "20-Areas/본부/", "exec": false, "save_url": false},
-  {"name": "hq-local", "sha256": "<hex64>", "write_prefix": null, "exec": false, "save_url": false}
+  {"name": "hq-local", "sha256": "<hex64>", "write_prefix": null, "exec": false, "save_url": false},
+  {"name": "folder-lister", "sha256": "<hex64>", "write_prefix": null, "exec": false, "save_url": false,
+   "exec_allow": ["ls 01-Inbox"]}
 ]}
 ```
 
@@ -138,7 +140,19 @@ works (for nginx: `proxy_buffering off;`, a long `proxy_read_timeout`).
   쓴 접두어, 백슬래시도 거절한다. `write_prefix: null`이면 쓰기는 전부 거절.
 - 본문·frontmatter에 비밀값 꼴(`sk-`, `ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, `hqt_`·`hqv_`·`hqc_`,
   JWT, `PRIVATE KEY` 등)이 있으면 `{"error":"비밀값으로 보이는 글이 있어 쓰지 않았습니다"}`.
-- `vault_exec`·`vault_save_url`은 `exec`·`save_url`이 `true`가 아니면 거절한다.
+- `vault_exec`·`vault_save_url`은 `exec`·`save_url`이 `true`가 아니면 거절한다. 단, 아래
+  `exec_allow`에 적힌 명령은 `exec`가 `false`여도 실행한다.
+- `exec_allow`(선택, 문자열 목록): 정해진 명령 몇 개만 열어 주는 최소 권한. `exec: true`는
+  `vault_exec` 전체(`rm`·`mv`·`cp`·`hermes`·스크립트 실행 포함)를 열므로, 폴더 목록 하나만
+  필요하면 이쪽을 쓴다.
+  - 보낸 `command`가 목록의 한 줄과 **글자 그대로 같을 때만** 실행한다. 부분 일치·패턴·공백
+    정리·따옴표 해석은 하지 않는다(뒤에 공백 하나만 붙어도 거절).
+  - 유니코드 정규화도 하지 않는다. 한글 경로는 디스크에 있는 형태(보통 NFC)로 적고, 호출하는
+    쪽도 같은 형태로 보내야 한다. NFC와 NFD는 서로 다른 명령으로 본다.
+  - 일치해도 `vault_exec`의 기존 검사(허용 명령, 셸 문법 금지, 볼트 안 경로)를 그대로 거친다.
+    적어 둔 명령은 `rm`이어도 실행되니 필요한 것만 적는다.
+  - 칸이 없거나 `null`·빈 목록이면 없는 것과 같다. 목록이 아니거나 빈 문자열·문자열이 아닌 값이
+    섞이면 그 토큰 항목 전체를 뺀다(401).
 - `rebuild_index=true`는 무시하고 `"index":"범위 토큰은 색인을 다시 만들 수 없습니다"`를 돌려준다(쓰기는 한다).
 - 같은 sha256이 두 번 이상 있으면 경고(이름만)를 남기고 그 항목들을 모두 뺀다.
 

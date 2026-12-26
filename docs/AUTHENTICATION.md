@@ -49,6 +49,16 @@ In `github` mode, if `MCP_AUTH_TOKEN` is also set, the server wraps
 Result: Claude Desktop connects via OAuth; Claude Code / scripts use the token;
 one server, one URL.
 
+## Scoped tokens
+
+Limited bearer tokens for other services, accepted alongside the owner token and
+OAuth. The token file format and rules are in the
+[README](../README.md#범위-토큰-다른-서비스용-제한-토큰).
+
+For `vault_exec`, prefer `exec_allow` over `exec: true` when a service only needs
+a fixed command: `"exec_allow": ["ls 01-Inbox"]` runs exactly that string and
+nothing else.
+
 ## Set up GitHub OAuth
 
 1. Register an OAuth App at <https://github.com/settings/developers> → **New OAuth App**:

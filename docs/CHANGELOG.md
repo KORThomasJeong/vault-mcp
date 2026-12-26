@@ -5,6 +5,10 @@ All notable changes to vault-mcp.
 ## Unreleased
 
 ### Added
+- **`exec_allow` for scoped tokens**: an optional list of exact `vault_exec`
+  commands (e.g. `["ls 01-Inbox"]`) a token may run while `exec` stays `false`.
+  Literal comparison only; the usual `vault_exec` checks still apply. A
+  malformed value drops the whole token entry.
 - **Transcript-done webhook** (`POST /hooks/transcript-done`): a custom HTTP
   route on the same FastMCP process — MCP protocol and this webhook share one
   server but are separate doors. When STT-web pushes a raw transcript into the

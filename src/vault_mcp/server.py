@@ -501,7 +501,8 @@ def build_server(config: Config) -> FastMCP:
         substitution) is refused, file paths stay inside the vault root, and
         python3/bash may only run scripts under ~/.hermes/ and ~/.claude/."""
         scope = current_scope()
-        if scope is not None and not scope.exec:
+        # Without `exec`, only a literally identical `exec_allow` line may run.
+        if scope is not None and not scope.exec and command not in scope.exec_allow:
             return {"ok": False, "error": "이 토큰은 vault_exec를 쓸 수 없습니다"}
         return run_vault_exec(command, config.vault_path)
 

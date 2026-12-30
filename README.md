@@ -142,6 +142,7 @@ works (for nginx: `proxy_buffering off;`, a long `proxy_read_timeout`).
   JWT, `PRIVATE KEY` 등)이 있으면 `{"error":"비밀값으로 보이는 글이 있어 쓰지 않았습니다"}`.
 - `vault_exec`·`vault_save_url`은 `exec`·`save_url`이 `true`가 아니면 거절한다. 단, 아래
   `exec_allow`에 적힌 명령은 `exec`가 `false`여도 실행한다.
+- `append_outside`(선택, 참/거짓): 참이면 `write_prefix` 밖의 **이미 있는** 노트에도 `mode: append`로 덧붙일 수 있다. 새로 만들기·덮어쓰기는 그대로 접두사 안에서만.
 - `exec_allow`(선택, 문자열 목록): 정해진 명령 몇 개만 열어 주는 최소 권한. `exec: true`는
   `vault_exec` 전체(`rm`·`mv`·`cp`·`hermes`·스크립트 실행 포함)를 열므로, 폴더 목록 하나만
   필요하면 이쪽을 쓴다.

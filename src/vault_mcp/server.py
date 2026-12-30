@@ -434,17 +434,17 @@ def build_server(config: Config) -> FastMCP:
         """Create, overwrite, or append to a note. The caller chooses `folder`
         (see vault_taxonomy). Writes are restricted to the PARA source buckets."""
         scope = current_scope()
-        scope_prefix = None
+        limits = {}
         if scope is not None:
             if scope.write_prefix is None:
                 return {"error": NO_WRITE_ERROR}
             if contains_secret(folder, filename, content, frontmatter):
                 return {"error": SECRET_ERROR}
-            scope_prefix = scope.write_prefix
+            limits = scope.write_limits(mode)
         try:
             result = write_note(
                 guard, folder, filename, content, mode, frontmatter,
-                scope_prefix=scope_prefix,
+                **limits,
             )
         except GuardError as e:
             return {"error": str(e)}

@@ -18,6 +18,8 @@ The token file holds only sha256 hex digests, never the raw tokens:
     - vault_write: the final path (after `..`, absolute paths and symlinks are
       resolved; NFC) must sit under ``write_prefix``; ``null`` denies all writes;
       the body / frontmatter must not look like it contains a secret.
+      With ``append_outside: true`` (and a non-null prefix) mode='append' may
+      also add to an *existing* note elsewhere; create/overwrite stay limited.
     - vault_exec / vault_save_url: refused unless the matching flag is true.
     - vault_exec with ``exec`` false still runs a command that is literally equal
       to one of the optional ``exec_allow`` strings (no trimming, patterns or
@@ -62,6 +64,16 @@ class TokenScope:
     exec: bool
     save_url: bool
     exec_allow: tuple[str, ...] = ()
+    append_outside: bool = False
+
+    def write_limits(self, mode: str) -> dict:
+        """write_note keyword arguments. With ``append_outside`` an append may
+        leave ``write_prefix`` (write_note only appends to existing notes)."""
+        if self.write_prefix is None:
+            raise ScopeError(NO_WRITE_ERROR)
+        if self.append_outside and mode == "append":
+            return {}
+        return {"scope_prefix": self.write_prefix}
 
     @classmethod
     def from_claims(cls, claims: dict[str, Any] | None) -> "TokenScope | None":
@@ -79,6 +91,7 @@ class TokenScope:
             exec=raw.get("exec") is True,
             save_url=raw.get("save_url") is True,
             exec_allow=exec_allow,
+            append_outside=raw.get("append_outside") is True,
         )
 
 
@@ -213,6 +226,7 @@ def _parse_tokens(data: Any) -> dict[str, TokenScope]:
                 exec=entry.get("exec") is True,
                 save_url=entry.get("save_url") is True,
                 exec_allow=exec_allow,
+                append_outside=entry.get("append_outside") is True,
             )
         except ValueError as e:
             # Never log the entry itself; the name is enough to find it.
@@ -284,6 +298,8 @@ class ScopedTokenVerifier(TokenVerifier):
         }
         if not scope.exec_allow:
             del claims[SCOPE_CLAIM]["exec_allow"]
+        if not scope.append_outside:
+            del claims[SCOPE_CLAIM]["append_outside"]
         return AccessToken(
             # The raw token stays out of the claims; the hash is enough to trace.
             token=digest,

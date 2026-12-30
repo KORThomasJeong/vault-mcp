@@ -16,9 +16,12 @@ import pytest
 from fastmcp.utilities.tests import asgi_server
 
 from vault_mcp.config import Config
+from vault_mcp.guards import VaultGuard
+from vault_mcp.notes import write_note
 from vault_mcp.scoped import (
     ScopeError,
     ScopedTokenVerifier,
+    _parse_tokens,
     contains_secret,
     ensure_under_prefix,
 )
@@ -715,3 +718,31 @@ def test_exec_allow_survives_claims_round_trip():
     # anything malformed allows nothing (never a substring match on a string)
     for bad in (ALLOWED, [ALLOWED, 1], {ALLOWED: True}, True, None):
         assert restore(bad).exec_allow == ()
+
+
+# --- append_outside: 접두사 밖 기존 노트에는 덧붙이기만 ----------------------
+
+
+@pytest.mark.parametrize("entry_extra,mode,allowed", [
+    ({"append_outside": True}, "append", True),
+    ({"append_outside": True}, "overwrite", False),
+    ({"append_outside": True}, "create", False),
+    ({}, "append", False),
+    ({"append_outside": "yes"}, "append", False),
+])
+def test_append_outside_write_prefix(vault, tmp_path, entry_extra, mode, allowed):
+    note = vault / "10-Projects" / "a.md"
+    note.write_text("원래 글\n", encoding="utf-8")
+    scope = _parse_tokens({"tokens": [_team_entry(**entry_extra)]})[_sha(TEAM)]
+    guard = VaultGuard(vault)
+    filename = "new.md" if mode == "create" else "a.md"
+    args = (guard, "10-Projects", filename, "결과", mode)
+    kwargs = scope.write_limits(mode)
+    if allowed:
+        write_note(*args, **kwargs)
+        assert note.read_text(encoding="utf-8") == "원래 글\n\n결과\n"
+    else:
+        with pytest.raises(ScopeError):
+            write_note(*args, **kwargs)
+        assert note.read_text(encoding="utf-8") == "원래 글\n"
+        assert not (vault / "10-Projects" / "new.md").exists()
